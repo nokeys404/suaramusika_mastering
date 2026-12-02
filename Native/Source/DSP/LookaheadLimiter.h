@@ -115,7 +115,7 @@ public:
     void process(float* chL, float* chR, int numSamples) noexcept {
         if (numSamples <= 0) return;
 
-        float minGrDb = 0.0f;
+        float minTotalGain = 1.0f;
         bool emergencyHit = false;
         const float emergencyCeil = coeffs_.emergencyCeil;
 
@@ -191,14 +191,13 @@ public:
                 applyEmergencySafety(outL, &outR, emergencyCeil, emergencyHit);
             }
 
-            const float grDb = gainToDb(totalGain, -40.0f);
-            if (grDb < minGrDb) minGrDb = grDb;
+            if (totalGain < minTotalGain) minTotalGain = totalGain;
 
             chL[i] = sanitizeSample(outL);
             if (chR) chR[i] = sanitizeSample(outR);
         }
 
-        lastGrDb_ = minGrDb;
+        lastGrDb_ = (minTotalGain < 0.999999f) ? gainToDb(minTotalGain, -40.0f) : 0.0f;
         emergencyTriggered_ = emergencyHit;
     }
 

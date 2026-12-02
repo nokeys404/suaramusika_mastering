@@ -80,7 +80,7 @@ public:
                 gainToDb(det), coeffs_.thresholdDb, coeffs_.ratio, 4.0f);
             if (grDb < minGr) minGr = grDb;
 
-            const float compGain = dbToGain(grDb) * smoothMakeup_.next();
+            const float compGain = ((grDb < -1e-5f) ? dbToGain(grDb) : 1.0f) * smoothMakeup_.next();
             const float wetL = dryL * compGain;
             const float wetR = dryR * compGain;
             const float mix = smoothMix_.next();

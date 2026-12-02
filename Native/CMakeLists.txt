@@ -32,6 +32,10 @@ else()
     target_compile_options(AIMasterStabilityTest PRIVATE -Wall -Wextra -O2 -pthread)
 endif()
 
+if(WIN32)
+    target_link_libraries(AIMasterStabilityTest PRIVATE psapi winmm)
+endif()
+
 # ==============================================================================
 # JUCE 8 Plugin (VST3 + Standalone Windows App)
 # ==============================================================================

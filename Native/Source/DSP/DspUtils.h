@@ -6,7 +6,51 @@
 #include <cstdint>
 #include <cstring>
 
+#if defined(__SSE__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
+#include <xmmintrin.h>
+#if defined(__SSE3__) || defined(_M_X64) || defined(_MSC_VER)
+#include <pmmintrin.h>
+#define AI_MASTER_HAS_DAZ 1
+#endif
+#define AI_MASTER_HAS_FTZ 1
+#endif
+
 namespace ai_master {
+
+// Portable FTZ/DAZ RAII guard (mirrors juce::ScopedNoDenormals for standalone & headless audio threads)
+class ScopedNoDenormals {
+public:
+    ScopedNoDenormals() noexcept {
+#ifdef AI_MASTER_HAS_FTZ
+        prevFtz_ = _MM_GET_FLUSH_ZERO_MODE();
+        _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+#endif
+#ifdef AI_MASTER_HAS_DAZ
+        prevDaz_ = _MM_GET_DENORMALS_ZERO_MODE();
+        _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+#endif
+    }
+
+    ~ScopedNoDenormals() noexcept {
+#ifdef AI_MASTER_HAS_FTZ
+        _MM_SET_FLUSH_ZERO_MODE(prevFtz_);
+#endif
+#ifdef AI_MASTER_HAS_DAZ
+        _MM_SET_DENORMALS_ZERO_MODE(prevDaz_);
+#endif
+    }
+
+    ScopedNoDenormals(const ScopedNoDenormals&) = delete;
+    ScopedNoDenormals& operator=(const ScopedNoDenormals&) = delete;
+
+private:
+#ifdef AI_MASTER_HAS_FTZ
+    unsigned int prevFtz_ = 0;
+#endif
+#ifdef AI_MASTER_HAS_DAZ
+    unsigned int prevDaz_ = 0;
+#endif
+};
 
 constexpr float kPi = 3.14159265358979323846f;
 
@@ -20,7 +64,8 @@ inline float gainToDb(float lin, float floorDb = -70.0f) noexcept {
 }
 
 inline float sanitizeSample(float x) noexcept {
-    return std::isfinite(x) ? x : 0.0f;
+    if (!std::isfinite(x)) return 0.0f;
+    return (std::abs(x) < 1e-25f) ? 0.0f : x;
 }
 
 // ============================================================================
@@ -191,6 +236,7 @@ struct StereoEnvelope {
         const float det = std::max(std::abs(L), std::abs(R));
         const float c = (det > env) ? attCoeff : relCoeff;
         env = c * env + (1.0f - c) * det;
+        if (env < 1e-25f) env = 0.0f;
         return env;
     }
 };
@@ -344,8 +390,8 @@ private:
     std::array<T, 3> slots_{};
     alignas(64) std::atomic<uint8_t> state_{ 1u };
     alignas(64) uint8_t writerIdx_ = 2;
-    alignas(64) uint8_t readerIdx_ = 0;
     std::atomic<uint64_t> writeCount_{ 0 };
+    alignas(64) uint8_t readerIdx_ = 0;
 };
 
 } // namespace ai_master

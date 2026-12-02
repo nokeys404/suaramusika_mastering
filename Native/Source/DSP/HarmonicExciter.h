@@ -69,6 +69,12 @@ public:
         if (numSamples <= 0 || !coeffs_.enabled) return;
 
         const float evenAmt = coeffs_.evenMix;
+        float cachedDrv = -1.0f;
+        float pre = 1.0f;
+        float bias = 0.0f;
+        float tanhBias = 0.0f;
+        float norm = 1.0f;
+
         for (int i = 0; i < numSamples; ++i) {
             const float inL = chL[i];
             const float inR = chR ? chR[i] : inL;
@@ -82,12 +88,16 @@ public:
             hpf_.processSample(hpL, hpR);
 
             // Asymmetric waveshaping generates both odd (3rd/5th) and even (2nd) overtones
-            const float pre = 1.0f + drv * 6.5f;
-            const float bias = 0.12f * evenAmt * drv;
-            const float norm = 1.0f / std::tanh(pre);
+            if (std::abs(drv - cachedDrv) > 1e-6f) {
+                cachedDrv = drv;
+                pre = 1.0f + drv * 6.5f;
+                bias = 0.12f * evenAmt * drv;
+                tanhBias = std::tanh(bias);
+                norm = 1.0f / std::tanh(pre);
+            }
 
-            float satL = (std::tanh(hpL * pre + bias) - std::tanh(bias)) * norm;
-            float satR = (std::tanh(hpR * pre + bias) - std::tanh(bias)) * norm;
+            float satL = (std::tanh(hpL * pre + bias) - tanhBias) * norm;
+            float satR = (std::tanh(hpR * pre + bias) - tanhBias) * norm;
 
             dcBlock_.processSample(satL, satR);
 

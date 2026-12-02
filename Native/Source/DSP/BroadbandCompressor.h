@@ -76,7 +76,7 @@ public:
                 gainToDb(det), coeffs_.thresholdDb, coeffs_.ratio, coeffs_.kneeDb);
             if (grDb < minGr) minGr = grDb;
 
-            const float g = dbToGain(grDb) * smoothMakeup_.next();
+            const float g = ((grDb < -1e-5f) ? dbToGain(grDb) : 1.0f) * smoothMakeup_.next();
             chL[i] = L * g;
             if (chR) chR[i] = R * g;
         }
