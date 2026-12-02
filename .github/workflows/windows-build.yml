@@ -1,0 +1,77 @@
+name: Windows 11 Native VST3 & Standalone Build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (Visual Studio 2022 x64 + JUCE 8.0.4)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force -Path Native/build/ci-logs | Out-Null
+          cmake -B Native/build -S Native `
+            -G "Visual Studio 17 2022" -A x64 `
+            -DBUILD_JUCE_PLUGIN=ON `
+            -DCOPY_VST3_AFTER_BUILD=OFF 2>&1 | Tee-Object -FilePath Native/build/ci-logs/cmake-configure.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build VST3, Standalone, and Native C++ Tests (Release)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force -Path Native/build/ci-logs | Out-Null
+          cmake --build Native/build --config Release --parallel 4 2>&1 | Tee-Object -FilePath Native/build/ci-logs/cmake-build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Headless DSP & Concurrency Unit Tests
+        run: |
+          $ErrorActionPreference = 'Continue'
+          & Native/build/Release/AIMasterDspTests.exe 2>&1 | Tee-Object -FilePath Native/build/ci-logs/dsp-unit-tests.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Real-Time Wall-Clock Sanity Soak (5 seconds)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          & Native/build/Release/AIMasterStabilityTest.exe --wall-clock --seconds 5 2>&1 | Tee-Object -FilePath Native/build/ci-logs/stability-wallclock-5s.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify Generated Windows Release Artifacts
+        run: |
+          $requiredPaths = @(
+            "Native/build/AIMasteringStudio_artefacts/Release/VST3/AI Mastering Studio.vst3",
+            "Native/build/AIMasteringStudio_artefacts/Release/Standalone/AI Mastering Studio.exe",
+            "Native/build/Release/AIMasterDspTests.exe",
+            "Native/build/Release/AIMasterStabilityTest.exe"
+          )
+          foreach ($p in $requiredPaths) {
+            if (-not (Test-Path -LiteralPath $p)) {
+              Write-Error "Missing expected build artifact: $p"
+              exit 1
+            }
+            Write-Host "Verified artifact: $p"
+          }
+
+      - name: Upload Windows VST3, Standalone EXE & Build Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-mastering-studio-windows-x64-release
+          path: |
+            Native/build/AIMasteringStudio_artefacts/Release/VST3/
+            Native/build/AIMasteringStudio_artefacts/Release/Standalone/
+            Native/build/Release/AIMasterDspTests.exe
+            Native/build/Release/AIMasterStabilityTest.exe
+            Native/build/ci-logs/
+          retention-days: 30

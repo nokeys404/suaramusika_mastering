@@ -1,0 +1,8 @@
+{
+  "name": "Remix AI Mastering Studio",
+  "description": "Browser-based audio mastering workstation with real-time Web Audio DSP chain, ITU-R BS.1770 LUFS \u0026 spectrum metering, adaptive rule-based AI mastering assistant, 11 genre presets, and JUCE C++ VST3 architecture.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
