@@ -88,7 +88,7 @@ public:
             hpf_.processSample(hpL, hpR);
 
             // Asymmetric waveshaping generates both odd (3rd/5th) and even (2nd) overtones
-            if (std::abs(drv - cachedDrv) > 1e-6f) {
+            if (drv != cachedDrv) {
                 cachedDrv = drv;
                 pre = 1.0f + drv * 6.5f;
                 bias = 0.12f * evenAmt * drv;

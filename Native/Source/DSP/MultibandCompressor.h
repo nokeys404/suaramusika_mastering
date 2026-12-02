@@ -127,7 +127,7 @@ public:
                 const float grDb = computeSoftKneeGainReductionDb(
                     gainToDb(det), coeffs_.thresholdDb[k], coeffs_.ratio[k], 2.5f);
                 if (grDb < minGr[k]) minGr[k] = grDb;
-                const float gain = ((grDb < -1e-5f) ? dbToGain(grDb) : 1.0f) * smoothMakeup_[k].next();
+                const float gain = ((grDb < 0.0f) ? dbToGain(grDb) : 1.0f) * smoothMakeup_[k].next();
                 *bandL[k] *= gain;
                 *bandR[k] *= gain;
             }

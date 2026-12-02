@@ -197,7 +197,7 @@ public:
             if (chR) chR[i] = sanitizeSample(outR);
         }
 
-        lastGrDb_ = (minTotalGain < 0.999999f) ? gainToDb(minTotalGain, -40.0f) : 0.0f;
+        lastGrDb_ = (minTotalGain < 1.0f) ? gainToDb(minTotalGain, -40.0f) : 0.0f;
         emergencyTriggered_ = emergencyHit;
     }
 

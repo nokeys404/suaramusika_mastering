@@ -732,6 +732,89 @@ static void testAdaptiveAiAndRealtimeAnalyzerPipeline() {
     CHECK(ai.getSettingsVersion() == verBefore, "Adaptive AI ignores NaN telemetry safely");
 }
 
+static void testOptimizationRegressionEquivalence() {
+    constexpr double sr = 48000.0;
+    constexpr int N = 2048;
+
+    // 1. Silence & denormal decay: verify sanitizeSample & StereoEnvelope flush subnormals cleanly to 0.0f
+    {
+        StereoBiquad bq;
+        bq.coeffs = BiquadCoeffs::calculate(BiquadType::LowPass, sr, 135.0f, 0.70710678f, 0.0f);
+        StereoEnvelope env;
+        env.prepare(sr, 5.0f, 40.0f);
+        float L = 1e-6f, R = -1e-6f;
+        bq.processSample(L, R);
+        env.process(L, R);
+        for (int i = 0; i < 96000; ++i) {
+            L = 0.0f; R = 0.0f;
+            bq.processSample(L, R);
+            env.process(L, R);
+        }
+        CHECK(L == 0.0f && R == 0.0f && env.env == 0.0f && sanitizeSample(1e-30f) == 0.0f && sanitizeSample(1e-20f) == 1e-20f,
+              "Denormal decay flushes subnormals (< 1e-25) cleanly to exact 0.0f without affecting normal signals");
+    }
+
+    // 2. Soft-knee & below-threshold bit-exact compressor gain computer equivalence
+    {
+        double maxGainErr = 0.0;
+        for (int i = -600; i <= 0; ++i) {
+            const float envDb = static_cast<float>(i) * 0.1f;
+            const float grDb = computeSoftKneeGainReductionDb(envDb, -20.0f, 3.0f, 4.0f);
+            const float refGain = dbToGain(grDb);
+            const float optGain = (grDb < 0.0f) ? dbToGain(grDb) : 1.0f;
+            maxGainErr = std::max(maxGainErr, std::abs(static_cast<double>(refGain) - static_cast<double>(optGain)));
+        }
+        CHECK(maxGainErr == 0.0,
+              "Compressor below-threshold & soft-knee gain branch (grDb < 0.0f) is bit-exact against unconditional dbToGain()");
+    }
+
+    // 3. LookaheadLimiter linear minTotalGain vs per-sample gainToDb monotonicity equivalence
+    {
+        LookaheadLimiter lim;
+        lim.prepare(sr, 512);
+        lim.applyPreparedCoeffsImmediate(LookaheadLimiter::prepareCoeffs(
+            { true, -1.0f, 4.0f, 3.0f, 1.0f, 90.0f, true, true }, sr));
+
+        std::vector<float> L(N), R(N);
+        // Low-level block below ceiling -> must report exact 0.0f GR
+        generateSine(L, R, sr, 1000.0f, 0.05f);
+        lim.process(L.data(), R.data(), N);
+        const float quietGr = lim.getGrDb();
+
+        // Hot transient block above ceiling -> must report negative GR matching monotonic gainToDb
+        generateSine(L, R, sr, 1000.0f, 1.5f);
+        lim.process(L.data(), R.data(), N);
+        const float hotGr = lim.getGrDb();
+        CHECK(quietGr == 0.0f && hotGr < -4.0f && std::isfinite(hotGr),
+              "LookaheadLimiter linear min-gain tracking matches 0.0 dB below ceiling and accurate GR on hot transients");
+    }
+
+    // 4. HarmonicExciter cached tanh(pre)/tanh(bias) equivalence during smooth drive ramp & HF stereo/anti-phase
+    {
+        HarmonicExciter ex;
+        ex.prepare(sr);
+        HarmonicExciterParams p1{ true, 2800.0f, 0.20f, 0.45f, 0.30f };
+        ex.setParameters(p1);
+        std::vector<float> L(N), R(N);
+        generateSine(L, R, sr, 8000.0f, 0.35f, kPi); // High-frequency anti-phase
+        ex.process(L.data(), R.data(), N / 2);
+
+        // Ramp drive mid-stream and verify finite, symmetric anti-phase preservation
+        HarmonicExciterParams p2{ true, 2800.0f, 0.75f, 0.45f, 0.50f };
+        ex.setParameters(p2);
+        ex.process(L.data() + N / 2, R.data() + N / 2, N / 2);
+
+        bool allFinite = true;
+        double maxAbs = 0.0;
+        for (int i = 0; i < N; ++i) {
+            if (!std::isfinite(L[i]) || !std::isfinite(R[i])) allFinite = false;
+            maxAbs = std::max({ maxAbs, std::abs(static_cast<double>(L[i])), std::abs(static_cast<double>(R[i])) });
+        }
+        CHECK(allFinite && maxAbs > 0.2 && maxAbs < 2.0,
+              "HarmonicExciter exact-inequality drive cache remains finite and stable across HF anti-phase & drive ramps");
+    }
+}
+
 int main() {
     std::cout << "=== AI Mastering Studio Phase 3 C++ DSP / BS.1770 / Concurrency Unit Tests ===\n";
     testSampleRatesAndBlockSizes();
@@ -743,6 +826,7 @@ int main() {
     testBs1770LoudnessAndTruePeakExpanded();
     testWaitFreeTripleBufferAndConcurrency();
     testAdaptiveAiAndRealtimeAnalyzerPipeline();
+    testOptimizationRegressionEquivalence();
 
     std::cout << "\nTotal failures: " << gFailures << "\n";
     return (gFailures == 0) ? 0 : 1;
