@@ -124,11 +124,16 @@ ThreadCpuSample sampleCurrentThreadCpu() noexcept {
 
 // Mirrors real Windows DAW/WASAPI/ASIO audio thread scheduling (MMCSS "Pro Audio" +
 // Power-Throttling disable) while keeping all deadline criteria 100% unchanged.
+// Checks every Windows API return value and never silently treats failed registration as active.
 class ScopedRealTimeAudioPriority {
 public:
-    explicit ScopedRealTimeAudioPriority(bool enable) noexcept {
-        if (!enable) {
-            modeDesc_ = "Disabled (--no-rt-priority; OS default priority)";
+    ScopedRealTimeAudioPriority(bool wallClockMode, bool enableRtPriority) {
+        if (!wallClockMode) {
+            modeDesc_ = "OS default priority (accelerated mode; RT scheduling not requested)";
+            return;
+        }
+        if (!enableRtPriority) {
+            modeDesc_ = "OS default priority (explicitly disabled via --no-rt-priority)";
             return;
         }
 #if defined(_WIN32)
@@ -137,47 +142,82 @@ public:
         THREAD_POWER_THROTTLING_STATE pts{};
         pts.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
         pts.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
-        pts.StateMask = 0; // Explicitly disable power throttling
-        powerThrottlingDisabled_ = (SetThreadInformation(
-            GetCurrentThread(), ThreadPowerThrottling, &pts, sizeof(pts)) != 0);
+        pts.StateMask = 0; // Explicitly disable execution-speed power throttling
+        if (SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &pts, sizeof(pts)) != 0) {
+            powerThrottlingDisabled_ = true;
+        } else {
+            powerThrottlingErr_ = GetLastError();
+        }
 #endif
         prevPriority_ = GetThreadPriority(GetCurrentThread());
 
         // 2. Dynamically load Avrt.dll for Windows MMCSS "Pro Audio" (same API used by JUCE/WASAPI)
         avrtModule_ = LoadLibraryW(L"avrt.dll");
-        if (avrtModule_ != nullptr) {
+        if (avrtModule_ == nullptr) {
+            mmcssErr_ = GetLastError();
+        } else {
             using AvSetMmFn = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
             using AvSetPrioFn = BOOL(WINAPI*)(HANDLE, int);
             auto setMm = reinterpret_cast<AvSetMmFn>(GetProcAddress(avrtModule_, "AvSetMmThreadCharacteristicsW"));
             auto setPrio = reinterpret_cast<AvSetPrioFn>(GetProcAddress(avrtModule_, "AvSetMmThreadPriority"));
-            if (setMm != nullptr) {
+            if (setMm == nullptr) {
+                mmcssErr_ = GetLastError();
+                FreeLibrary(avrtModule_);
+                avrtModule_ = nullptr;
+            } else {
                 DWORD taskIdx = 0;
                 avrtHandle_ = setMm(L"Pro Audio", &taskIdx);
                 if (avrtHandle_ != nullptr) {
+                    mmcssActive_ = true;
                     if (setPrio != nullptr) {
                         // AVRT_PRIORITY_CRITICAL = 2
-                        setPrio(avrtHandle_, 2);
+                        if (setPrio(avrtHandle_, 2) != 0) {
+                            avrtCriticalActive_ = true;
+                        } else {
+                            avrtCriticalErr_ = GetLastError();
+                        }
+                    } else {
+                        avrtCriticalErr_ = GetLastError();
                     }
-                    mmcssActive_ = true;
-                    modeDesc_ = powerThrottlingDisabled_
-                        ? "Windows MMCSS \"Pro Audio\" (Critical) + PowerThrottling OFF"
-                        : "Windows MMCSS \"Pro Audio\" (Critical)";
-                    return;
+                } else {
+                    mmcssErr_ = GetLastError();
+                    FreeLibrary(avrtModule_);
+                    avrtModule_ = nullptr;
                 }
             }
         }
 
-        // Fallback if MMCSS service is unavailable (e.g., headless CI runner)
-        if (SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) != 0) {
-            priorityRaised_ = true;
-            modeDesc_ = powerThrottlingDisabled_
-                ? "Windows THREAD_PRIORITY_HIGHEST (MMCSS unavailable) + PowerThrottling OFF"
-                : "Windows THREAD_PRIORITY_HIGHEST (MMCSS unavailable)";
-        } else {
-            modeDesc_ = "Windows OS default priority (elevation denied)";
+        // 3. Fallback if MMCSS registration failed or Avrt.dll is unavailable
+        if (!mmcssActive_) {
+            if (SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) != 0) {
+                fallbackHighestActive_ = true;
+            } else {
+                fallbackErr_ = GetLastError();
+            }
         }
+
+        // Compose explicit, truthful status string reflecting every API call result
+        if (mmcssActive_) {
+            modeDesc_ = "Windows MMCSS \"Pro Audio\"=ACTIVE, AVRT_PRIORITY_CRITICAL=";
+            modeDesc_ += avrtCriticalActive_
+                ? "ACTIVE"
+                : ("FAILED(err=" + std::to_string(avrtCriticalErr_) + ")");
+        } else {
+            modeDesc_ = "Windows MMCSS \"Pro Audio\"=FAILED(err=" + std::to_string(mmcssErr_) + "), Fallback THREAD_PRIORITY_HIGHEST=";
+            modeDesc_ += fallbackHighestActive_
+                ? "ACTIVE"
+                : ("FAILED(err=" + std::to_string(fallbackErr_) + ")");
+        }
+#ifdef THREAD_POWER_THROTTLING_CURRENT_VERSION
+        modeDesc_ += ", PowerThrottlingOff=";
+        modeDesc_ += powerThrottlingDisabled_
+            ? "ACTIVE"
+            : ("FAILED(err=" + std::to_string(powerThrottlingErr_) + ")");
 #else
-        modeDesc_ = "Linux default scheduler (non-root)";
+        modeDesc_ += ", PowerThrottlingOff=UNSUPPORTED_SDK";
+#endif
+#else
+        modeDesc_ = "Linux default scheduler (non-root; Windows MMCSS/EcoQoS N/A)";
 #endif
     }
 
@@ -187,7 +227,7 @@ public:
             using AvRevertFn = BOOL(WINAPI*)(HANDLE);
             auto revertMm = reinterpret_cast<AvRevertFn>(GetProcAddress(avrtModule_, "AvRevertMmThreadCharacteristics"));
             if (revertMm != nullptr) {
-                revertMm(avrtHandle_);
+                (void)revertMm(avrtHandle_);
             }
             avrtHandle_ = nullptr;
         }
@@ -195,35 +235,62 @@ public:
             FreeLibrary(avrtModule_);
             avrtModule_ = nullptr;
         }
-        if (priorityRaised_ && prevPriority_ != THREAD_PRIORITY_ERROR_RETURN) {
+        if (fallbackHighestActive_ && prevPriority_ != THREAD_PRIORITY_ERROR_RETURN) {
             SetThreadPriority(GetCurrentThread(), prevPriority_);
         }
+#ifdef THREAD_POWER_THROTTLING_CURRENT_VERSION
+        if (powerThrottlingDisabled_) {
+            THREAD_POWER_THROTTLING_STATE resetPts{};
+            resetPts.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+            resetPts.ControlMask = 0; // Restore OS default throttling policy
+            resetPts.StateMask = 0;
+            SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &resetPts, sizeof(resetPts));
+            powerThrottlingDisabled_ = false;
+        }
+#endif
 #endif
     }
 
     ScopedRealTimeAudioPriority(const ScopedRealTimeAudioPriority&) = delete;
     ScopedRealTimeAudioPriority& operator=(const ScopedRealTimeAudioPriority&) = delete;
 
-    const char* description() const noexcept { return modeDesc_; }
+    const char* description() const noexcept { return modeDesc_.c_str(); }
     bool isMmcssActive() const noexcept { return mmcssActive_; }
+    bool isAvrtCriticalActive() const noexcept { return avrtCriticalActive_; }
 
 private:
-    const char* modeDesc_ = "Default";
+    std::string modeDesc_ = "Default";
     bool mmcssActive_ = false;
+    bool avrtCriticalActive_ = false;
 #if defined(_WIN32)
     HMODULE avrtModule_ = nullptr;
     HANDLE avrtHandle_ = nullptr;
     int prevPriority_ = THREAD_PRIORITY_ERROR_RETURN;
-    bool priorityRaised_ = false;
+    bool fallbackHighestActive_ = false;
     bool powerThrottlingDisabled_ = false;
+    DWORD mmcssErr_ = 0;
+    DWORD avrtCriticalErr_ = 0;
+    DWORD fallbackErr_ = 0;
+    DWORD powerThrottlingErr_ = 0;
 #endif
 };
 
-void lowerBackgroundWorkerPriority() noexcept {
+struct WorkerPriorityResult {
+    bool supported = false;
+    bool succeeded = false;
+    uint32_t lastError = 0;
+};
+
+WorkerPriorityResult lowerBackgroundWorkerPriority() noexcept {
 #if defined(_WIN32)
     // Mirrors PluginProcessor.cpp juce::Thread::Priority::low so the background FFT/AI thread
     // never preempts the simulated real-time audio thread on the same core.
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    if (SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) != 0) {
+        return { true, true, 0 };
+    }
+    return { true, false, static_cast<uint32_t>(GetLastError()) };
+#else
+    return { false, false, 0 };
 #endif
 }
 
@@ -428,12 +495,16 @@ void printDiagnosticRecordLine(std::ostream& os, const char* label, const Deadli
        << " | phase=" << programPhaseName(r.programPhase)
        << " | cbWall=" << r.cbWallMs << "ms"
        << " (dsp=" << r.dspWallMs << "ms, snapApply=" << r.snapApplyMs << "ms, fifoPush=" << r.fifoPushMs << "ms)"
-       << " | threadCpu=";
+       << " | audioThreadCpu=";
     if (r.hasThreadCpu) os << r.threadCpuMs << "ms"; else os << "N/A";
-    os << " | cycRatio=";
+#if defined(_WIN32)
+    os << " | audioThreadCycleRatio=";
+#else
+    os << " | audioThreadCpuNsRatio=";
+#endif
     if (r.hasThreadCycles) os << cycRatio << "x"; else os << "N/A";
-    os << " | pfDelta=";
-    if (r.hasPageFaults) os << r.pageFaultDelta; else os << "N/A";
+    os << " | procPfDelta=";
+    if (r.hasPageFaults) os << r.pageFaultDelta; else os << "not_sampled";
     os << " | snap=";
     if (r.snapshotApplied) os << "YES(v" << r.snapshotVersion << ")"; else os << "no";
     os << " | worker=" << workerPhaseName(r.workerPhaseStart) << "->" << workerPhaseName(r.workerPhaseEnd)
@@ -488,7 +559,7 @@ int main(int argc, char** argv) {
         1, static_cast<uint64_t>(std::llround(sampleRate / static_cast<double>(blockSize))));
 
     // Configure audio thread scheduling (mirrors real Windows DAW MMCSS "Pro Audio" in wall-clock mode)
-    ScopedRealTimeAudioPriority rtAudioPriority(wallClockMode && enableRtPriority);
+    ScopedRealTimeAudioPriority rtAudioPriority(wallClockMode, enableRtPriority);
 
     std::cout << std::fixed << std::setprecision(4);
     std::cout << "=== AI Mastering Studio Stability Test ("
@@ -557,13 +628,19 @@ int main(int argc, char** argv) {
         std::atomic<uint64_t> aiCycles{ 0 };
         std::atomic<uint64_t> snapshotsBuilt{ 0 };
         std::atomic<uint64_t> lastActiveUs{ 0 };
+        std::atomic<uint32_t> priorityState{ 0 }; // 0=N/A(non-Windows), 1=BELOW_NORMAL OK, 2=FAILED
+        std::atomic<uint32_t> priorityErr{ 0 };
     };
     WorkerTelemetry workerTelemetry;
     std::atomic<bool> stopWorker{ false };
 
     // Dedicated low-priority background control/AI/analysis thread mirroring PluginProcessor::run()
     std::thread worker([&] {
-        lowerBackgroundWorkerPriority();
+        const WorkerPriorityResult wpr = lowerBackgroundWorkerPriority();
+        if (wpr.supported) {
+            workerTelemetry.priorityErr.store(wpr.lastError, std::memory_order_relaxed);
+            workerTelemetry.priorityState.store(wpr.succeeded ? 1u : 2u, std::memory_order_release);
+        }
         ScopedNoDenormals workerNoDenormals;
         uint64_t seq = 2;
         uint64_t lastAiVer = 0;
@@ -813,12 +890,16 @@ int main(int argc, char** argv) {
             if (isNewWorstCb) {
                 worstCallbackRecord = rec;
             }
-        } else if (isNewWorstCb) {
-            worstCallbackRecord = buildDiagRecord(false);
-        }
-
-        if (isNewWorstSync) {
-            worstSyncRecord = buildDiagRecord(false);
+            if (isNewWorstSync) {
+                worstSyncRecord = rec;
+            }
+        } else {
+            if (isNewWorstCb) {
+                worstCallbackRecord = buildDiagRecord(false);
+            }
+            if (isNewWorstSync) {
+                worstSyncRecord = buildDiagRecord(false);
+            }
         }
 
         // Separate wall-clock schedule overrun counter (flags OS scheduler stalls without mislabeling DSP)
@@ -945,8 +1026,27 @@ int main(int argc, char** argv) {
               << " ms (maxSnapApply=" << maxSnapApplyMs
               << " ms, maxFifoPush=" << maxFifoPushMs
               << " ms) | total=" << totalSyncMs << " ms\n";
-    std::cout << "Thread CPU attribution baseline: avgThreadCpu=" << avgThreadCpuMs
-              << " ms | avgThreadCycles=" << static_cast<uint64_t>(avgCyclesPerBlock) << "\n";
+#if defined(_WIN32)
+    std::cout << "Audio-thread CPU baseline (bracketing [cbStart,cbEnd]): avgThreadCpu(GetThreadTimes)="
+              << avgThreadCpuMs << " ms | avgThreadCycles(QueryThreadCycleTime)="
+              << static_cast<uint64_t>(avgCyclesPerBlock) << "\n";
+#else
+    std::cout << "Audio-thread CPU baseline (bracketing [cbStart,cbEnd]): avgThreadCpu(CLOCK_THREAD_CPUTIME_ID)="
+              << avgThreadCpuMs << " ms | avgThreadCpuNs="
+              << static_cast<uint64_t>(avgCyclesPerBlock) << " ns\n";
+#endif
+    {
+        const uint32_t wps = workerTelemetry.priorityState.load(std::memory_order_acquire);
+        std::cout << "Background Worker Scheduling:   ";
+        if (wps == 1u) {
+            std::cout << "Windows THREAD_PRIORITY_BELOW_NORMAL=ACTIVE\n";
+        } else if (wps == 2u) {
+            std::cout << "Windows THREAD_PRIORITY_BELOW_NORMAL=FAILED(err="
+                      << workerTelemetry.priorityErr.load(std::memory_order_relaxed) << ")\n";
+        } else {
+            std::cout << "OS default (non-Windows)\n";
+        }
+    }
     std::cout << "Scheduler sleep/wait duration:  total=" << (totalSchedWaitMs * 0.001)
               << " s | avg=" << avgSchedWaitMs
               << " ms | max=" << maxSchedWaitMs
@@ -964,6 +1064,9 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "\n--- Bounded Deadline Miss & Worst-Spike Diagnostics ---\n";
+    std::cout << "  Scope notes: cbWall/dsp/snapApply/fifoPush = audio callback [cbStart,cbEnd]; "
+                 "audioThreadCpu/Ratio = audio-thread CPU bracketing [cbStart,cbEnd]; "
+                 "procPfDelta = process-wide page faults since last 1s or miss sample.\n";
     if (worstCallbackRecord.valid) {
         printDiagnosticRecordLine(std::cout, "WorstCallback", worstCallbackRecord, avgCyclesPerBlock);
     }
@@ -971,10 +1074,12 @@ int main(int argc, char** argv) {
         printDiagnosticRecordLine(std::cout, "WorstSync    ", worstSyncRecord, avgCyclesPerBlock);
     }
     if (recordedMissCount == 0) {
-        std::cout << "  Recorded deadline misses: 0\n";
+        std::cout << "  Recorded deadline misses: 0 (total misses: " << dspDeadlineMisses << ")\n";
     } else {
         std::cout << "  Recorded deadline misses: " << recordedMissCount
-                  << " (capacity " << kMaxRecordedMisses << ", overflow " << unrecordedMissCount << ")\n";
+                  << " of " << dspDeadlineMisses
+                  << " total (buffer capacity " << kMaxRecordedMisses
+                  << ", unrecorded overflow " << unrecordedMissCount << ")\n";
         for (size_t i = 0; i < recordedMissCount; ++i) {
             std::string lbl = "Miss #" + std::to_string(i + 1);
             printDiagnosticRecordLine(std::cout, lbl.c_str(), (*missRecords)[i], avgCyclesPerBlock);
@@ -986,7 +1091,8 @@ int main(int argc, char** argv) {
         if (csv) {
             csv << "record_type,block_index,sim_time_sec,wall_elapsed_sec,program_phase,"
                    "cb_wall_ms,dsp_wall_ms,sync_wall_ms,snap_apply_ms,fifo_push_ms,"
-                   "thread_cpu_ms,thread_cycles,cycle_ratio,page_fault_total,page_fault_delta,"
+                   "audio_thread_cpu_ms,audio_thread_cycles_or_ns,audio_thread_cycle_ratio,"
+                   "proc_page_fault_total,proc_page_fault_delta_since_sample,"
                    "snapshot_applied,snapshot_version,worker_phase_start,worker_phase_end,"
                    "worker_ai_cycles,worker_snapshots_built,worker_last_active_us,"
                    "wake_lateness_ms,sched_wait_ms\n";
