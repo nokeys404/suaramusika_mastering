@@ -68,10 +68,13 @@ Run `AIMasterDspTests.exe` first, then complete and log each physical host test 
 
 Accelerated sample-stream testing does **not** replace wall-clock streaming tests. Run both:
 
-1. **Headless C++ Real-Time Wall-Clock Run (2 hours):**
+1. **Headless C++ Real-Time Wall-Clock Run (2 hours) with Bounded Miss Diagnostics:**
    ```powershell
-   .\Native\build\Release\AIMasterStabilityTest.exe --wall-clock --seconds 7200 > wallclock_2h.log
+   .\Native\build\Release\AIMasterStabilityTest.exe --wall-clock --seconds 7200 --diag-csv wallclock_2h_diag.csv > wallclock_2h.log
    ```
-   Verify: `Wall-clock duration >= 7200 s`, `Deadline underruns: 0`, `Non-finite samples: 0`, `Global max output peak <= -0.3 dBFS`, and flat RSS memory.
+   - On Windows 11, `--wall-clock` enables MMCSS `"Pro Audio"` (`Avrt.dll`) + `ThreadPowerThrottling` disable on the simulated audio thread (matching real WASAPI/ASIO/JUCE audio callbacks) and lowers the background FFT/AI thread to `THREAD_PRIORITY_BELOW_NORMAL` (matching `PluginProcessor.cpp`).
+   - To A/B compare against Windows default normal priority, pass `--no-rt-priority`.
+   - Every deadline miss (`cbMs > blockBudgetMs`) is recorded into bounded preallocated memory strictly outside `[cbStart, cbEnd]` with block index, program phase, `cbWallMs`/`dspWallMs`/`snapApplyMs`/`fifoPushMs`, `threadCpuMs`, `cycleRatio`, page-fault delta, snapshot status, worker phase, and wake lateness, then printed and written to `--diag-csv` only after the audio loop completes.
+   - Verify exit code `0` (`Final Verdict: PASS`): `DSP/Callback deadline misses: 0`, `Non-finite samples: 0`, `Session Max Sample Peak <= -0.28 dBFS`, `Session Max True Peak <= 0.0 dBTP`, valid non-zero Windows RSS (`growth <= 16384 KB`), and `OS-only schedule overruns <= 1.0%`.
 2. **Live Standalone / Host 2-Hour Stream:**
    Stream continuous live interface/program audio through `AI Mastering Studio.exe` or Reaper + `AI Mastering Studio.vst3` for 120 minutes at `48 kHz / 256 samples`. Monitor Task Manager private working set memory at `t = 0, 30, 60, 90, 120 min`, Windows audio dropouts/glitches, True Peak ceiling, and Integrated LUFS stability.

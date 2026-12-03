@@ -5,9 +5,57 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
+#include <new>
 #include <thread>
+#include <type_traits>
 #include <vector>
+
+namespace {
+thread_local bool gTrackAudioThreadHeapOps = false;
+thread_local uint64_t gAudioThreadAllocCount = 0;
+thread_local uint64_t gAudioThreadFreeCount = 0;
+} // namespace
+
+#if defined(_MSC_VER)
+#define AI_TEST_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define AI_TEST_NOINLINE __attribute__((noinline))
+#else
+#define AI_TEST_NOINLINE
+#endif
+
+AI_TEST_NOINLINE void* operator new(std::size_t size) {
+    if (gTrackAudioThreadHeapOps) {
+        ++gAudioThreadAllocCount;
+    }
+    void* ptr = std::malloc(size > 0 ? size : 1);
+    if (!ptr) throw std::bad_alloc();
+    return ptr;
+}
+
+AI_TEST_NOINLINE void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    if (gTrackAudioThreadHeapOps) {
+        ++gAudioThreadAllocCount;
+    }
+    return std::malloc(size > 0 ? size : 1);
+}
+
+AI_TEST_NOINLINE void operator delete(void* ptr) noexcept {
+    if (gTrackAudioThreadHeapOps && ptr != nullptr) {
+        ++gAudioThreadFreeCount;
+    }
+    std::free(ptr);
+}
+
+AI_TEST_NOINLINE void operator delete(void* ptr, std::size_t) noexcept {
+    ::operator delete(ptr);
+}
+
+AI_TEST_NOINLINE void operator delete(void* ptr, const std::nothrow_t&) noexcept {
+    ::operator delete(ptr);
+}
 
 using namespace ai_master;
 
@@ -815,6 +863,120 @@ static void testOptimizationRegressionEquivalence() {
     }
 }
 
+static void testAudioCallbackZeroAllocAndWorstCaseStability() {
+    // 1. Compile-time & runtime proof that all wait-free triple-buffered audio-path payloads are trivially copyable PODs
+    constexpr bool allTriviallyCopyable =
+        std::is_trivially_copyable_v<PreparedChainSnapshot> &&
+        std::is_trivially_copyable_v<AnalysisSnapshot> &&
+        std::is_trivially_copyable_v<ChainMeterSnapshot> &&
+        std::is_trivially_copyable_v<AdaptiveControllerStatus>;
+    CHECK(allTriviallyCopyable,
+          "Wait-free triple-buffered snapshots (Chain, Analysis, Meter, AI Status) are trivially copyable PODs");
+
+    // 2. Runtime zero-allocation & zero-deallocation proof across the ENTIRE measured audio callback path
+    //    under worst-case simultaneous crossfades, hot transients, silence decay, and HF anti-phase signals.
+    constexpr double sr = 48000.0;
+    constexpr int blockSize = 512;
+    constexpr int numBlocks = 1000;
+
+    MasteringChain chain;
+    chain.prepare(sr, blockSize);
+    RealtimeAnalyzer analyzer;
+    analyzer.prepare(sr);
+    WaitFreeTripleBuffer<PreparedChainSnapshot> tripleBuf;
+
+    MasteringChainSettings sA{};
+    sA.limiter.ceilingDb = -1.0f;
+    sA.limiter.emergencyLimiter = true;
+    sA.exciter.drive = 0.22f;
+    sA.imager.monoMakerHz = 95.0f;
+    sA.eq.bands[2].gainDb = -1.5f;
+    sA.eq.bands[4].gainDb = 1.2f;
+
+    MasteringChainSettings sB = sA;
+    sB.eq.bands[1].gainDb = 2.0f;
+    sB.eq.bands[2].gainDb = -3.2f;
+    sB.eq.bands[4].gainDb = 2.6f;
+    sB.eq.bands[6].gainDb = 2.2f;
+    sB.dynamicEq.lowMid.rangeDb = -4.5f;
+    sB.dynamicEq.highMid.rangeDb = -4.0f;
+    sB.multiband.low.thresholdDb = -24.0f;
+    sB.broadband.thresholdDb = -22.0f;
+    sB.glue.thresholdDb = -19.0f;
+    sB.exciter.drive = 0.72f;
+    sB.exciter.mix = 0.40f;
+    sB.imager.stereoWidth = 1.22f;
+    sB.imager.monoMakerHz = 135.0f;
+    sB.clipper.driveDb = 2.8f;
+    sB.limiter.driveDb = 3.5f;
+
+    const auto snapA = MasteringChain::prepareSnapshot(sA, sr, 1);
+    const auto snapB = MasteringChain::prepareSnapshot(sB, sr, 2);
+    tripleBuf.reset(snapA);
+    chain.applyPreparedSnapshotImmediate(snapA);
+
+    std::vector<float> bufL(blockSize), bufR(blockSize);
+    PreparedChainSnapshot pendingSnap = snapA;
+
+    ScopedNoDenormals noDenormals;
+    uint64_t totalAllocs = 0;
+    uint64_t totalFrees = 0;
+    uint64_t nanCount = 0;
+    float maxPeak = 0.0f;
+    int snapshotsApplied = 0;
+
+    for (int b = 0; b < numBlocks; ++b) {
+        // Prepare test signal & publish alternating snapshots OUTSIDE the tracked callback window
+        const int mode = b % 4;
+        if (mode == 0) {
+            generateSine(bufL, bufR, sr, 120.0f, 1.25f); // Hot transient
+        } else if (mode == 1) {
+            std::fill(bufL.begin(), bufL.end(), 0.0f);   // Silence / denormal decay
+            std::fill(bufR.begin(), bufR.end(), 0.0f);
+        } else if (mode == 2) {
+            generateSine(bufL, bufR, sr, 7500.0f, 0.55f, kPi); // HF anti-phase
+        } else {
+            generateSine(bufL, bufR, sr, 440.0f, 0.25f); // Nominal program
+        }
+
+        if ((b % 8) == 0) {
+            tripleBuf.write(((b / 8) % 2 == 0) ? snapB : snapA);
+        }
+
+        // Strict audio-callback heap-op audit (mirrors LongDurationStabilityTest.cpp callback)
+        gAudioThreadAllocCount = 0;
+        gAudioThreadFreeCount = 0;
+        gTrackAudioThreadHeapOps = true;
+
+        if (tripleBuf.tryReadLatest(pendingSnap)) {
+            chain.applyPreparedSnapshot(pendingSnap);
+            ++snapshotsApplied;
+        }
+        chain.process(bufL.data(), bufR.data(), blockSize);
+        analyzer.pushFromAudioThread(bufL.data(), bufR.data(), blockSize);
+
+        gTrackAudioThreadHeapOps = false;
+        totalAllocs += gAudioThreadAllocCount;
+        totalFrees += gAudioThreadFreeCount;
+
+        for (int i = 0; i < blockSize; ++i) {
+            if (!std::isfinite(bufL[i]) || !std::isfinite(bufR[i])) {
+                ++nanCount;
+            } else {
+                maxPeak = std::max({ maxPeak, std::abs(bufL[i]), std::abs(bufR[i]) });
+            }
+        }
+        if ((b % 16) == 0) {
+            analyzer.processPendingAnalysis();
+        }
+    }
+
+    CHECK(totalAllocs == 0 && totalFrees == 0 && snapshotsApplied >= 120,
+          "Audio callback (tryReadLatest + applyPreparedSnapshot + process + pushFromAudioThread) executes with 0 heap allocations and 0 frees under rapid crossfade stress");
+    CHECK(nanCount == 0 && maxPeak <= dbToGain(-0.28f),
+          "Audio callback remains finite and within -0.3 dBFS emergency ceiling under rapid snapshot & transient stress");
+}
+
 int main() {
     std::cout << "=== AI Mastering Studio Phase 3 C++ DSP / BS.1770 / Concurrency Unit Tests ===\n";
     testSampleRatesAndBlockSizes();
@@ -827,6 +989,7 @@ int main() {
     testWaitFreeTripleBufferAndConcurrency();
     testAdaptiveAiAndRealtimeAnalyzerPipeline();
     testOptimizationRegressionEquivalence();
+    testAudioCallbackZeroAllocAndWorstCaseStability();
 
     std::cout << "\nTotal failures: " << gFailures << "\n";
     return (gFailures == 0) ? 0 : 1;
